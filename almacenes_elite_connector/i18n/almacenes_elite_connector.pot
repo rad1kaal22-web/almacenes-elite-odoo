@@ -1315,6 +1315,14 @@ msgstr ""
 #. odoo-python
 #: code:addons/almacenes_elite_connector/models/elite_api.py:0
 msgid ""
+"The Almacenes Elite address must start with https:// (the connection key is "
+"never sent unencrypted)."
+msgstr ""
+
+#. module: almacenes_elite_connector
+#. odoo-python
+#: code:addons/almacenes_elite_connector/models/elite_api.py:0
+msgid ""
 "The Almacenes Elite connection is disabled. Enable it in Purchase › "
 "Configuration › Settings."
 msgstr ""

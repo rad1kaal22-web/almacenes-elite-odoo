@@ -1092,6 +1092,12 @@ msgstr "NIF"
 #. module: almacenes_elite_connector
 #. odoo-python
 #: code:addons/almacenes_elite_connector/models/elite_api.py
+msgid "The Almacenes Elite address must start with https:// (the connection key is never sent unencrypted)."
+msgstr "La dirección de Almacenes Élite debe empezar por https:// (la clave de conexión nunca se envía sin cifrar)."
+
+#. module: almacenes_elite_connector
+#. odoo-python
+#: code:addons/almacenes_elite_connector/models/elite_api.py
 msgid "The Almacenes Elite connection is disabled. Enable it in Purchase › Configuration › Settings."
 msgstr "La conexión con Almacenes Élite está desactivada. Actívala en Compra › Configuración › Ajustes."
 

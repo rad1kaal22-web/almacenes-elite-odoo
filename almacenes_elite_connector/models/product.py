@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
 import base64
 import logging
+from urllib.parse import urlparse
 
 import requests
 
 from odoo import _, api, fields, models
+from odoo.tools import image_process
 
 from .compat import storable_vals
+from .elite_api import DEFAULT_URL
 
 _logger = logging.getLogger(__name__)
+
+IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 
 class ProductSupplierinfo(models.Model):
@@ -138,10 +143,34 @@ class ProductProduct(models.Model):
             vals['barcode'] = ean
         vals.update(storable_vals(Template, company.ea_product_storable))
         if company.ea_fetch_images and item.get('imagen'):
-            try:
-                resp = requests.get(item['imagen'], timeout=15)
-                if resp.status_code == 200 and resp.headers.get('Content-Type', '').startswith('image/'):
-                    vals['image_1920'] = base64.b64encode(resp.content)
-            except requests.exceptions.RequestException as exc:
-                _logger.info("Almacenes Elite image not downloaded for %s: %s", ref, exc)
+            image = self._ea_download_image(item['imagen'], company)
+            if image:
+                vals['image_1920'] = image
         return Template.create(vals).product_variant_id
+
+    @api.model
+    def _ea_download_image(self, url, company):
+        """Product image (base64) from Almacenes Elite: only https from their own website, at most 10 MB and only a real image
+        (anything else: no image)."""
+        hosts = {'almaceneselite.com', (urlparse(company.sudo().ea_api_url or DEFAULT_URL).hostname or '').lower()} - {''}
+        parsed = urlparse(str(url))
+        host = (parsed.hostname or '').lower()
+        if parsed.scheme != 'https' or not any(host == h or host.endswith('.' + h) for h in hosts):
+            _logger.info("Almacenes Elite image not downloaded (not from Almacenes Elite): %s", url)
+            return False
+        try:
+            with requests.get(url, timeout=15, stream=True, allow_redirects=False) as resp:
+                ctype = resp.headers.get('Content-Type', '')
+                if resp.status_code != 200 or not ctype.startswith('image/') or 'svg' in ctype:
+                    return False
+                data = b''
+                for chunk in resp.iter_content(65536):
+                    data += chunk
+                    if len(data) > IMAGE_MAX_BYTES:
+                        return False
+            if data.lstrip()[:1] == b'<':   # SVG/HTML is not taken as an image
+                return False
+            return base64.b64encode(image_process(data, verify_resolution=True))
+        except Exception as exc:   # no internet, too big, not an image...: the product is created without it
+            _logger.info("Almacenes Elite image not downloaded from %s: %s", url, exc)
+            return False

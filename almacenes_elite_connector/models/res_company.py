@@ -17,7 +17,7 @@ class ResCompany(models.Model):
         help="When enabled, Odoo exchanges with Almacenes Elite the data needed to buy from them: the orders placed on "
              "almaceneselite.com from this Odoo, their status, shipments and invoices, and the prices and stock of the products "
              "you buy from them.")
-    ea_api_url = fields.Char(string="Almacenes Elite address", default=DEFAULT_URL)
+    ea_api_url = fields.Char(string="Almacenes Elite address", default=DEFAULT_URL, groups='base.group_system')
     ea_api_key = fields.Char(string="Almacenes Elite connection key", groups='base.group_system', copy=False)
     ea_partner_id = fields.Many2one('res.partner', string="Almacenes Elite vendor", copy=False)
     ea_account_name = fields.Char(string="Customer account at Almacenes Elite", copy=False, readonly=True)

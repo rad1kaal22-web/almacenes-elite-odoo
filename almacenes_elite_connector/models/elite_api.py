@@ -20,7 +20,11 @@ _logger = logging.getLogger(__name__)
 API_PATH = '/website/action/elite-api'
 DEFAULT_URL = 'https://almaceneselite.com'
 TIMEOUT = 40
-USER_AGENT = 'OdooAlmacenesEliteConnector/18.0.1.1.0'
+try:
+    from odoo.modules.module import get_manifest
+    USER_AGENT = 'OdooAlmacenesEliteConnector/' + get_manifest('almacenes_elite_connector')['version']
+except Exception:   # very old Odoo or the module is not in the addons path yet
+    USER_AGENT = 'OdooAlmacenesEliteConnector/18.0.1.2.0'
 
 
 class AlmacenesEliteApi(models.AbstractModel):
@@ -35,7 +39,14 @@ class AlmacenesEliteApi(models.AbstractModel):
             raise UserError(_("The Almacenes Elite connection is disabled. Enable it in Purchase › Configuration › Settings."))
         if not company.ea_api_key:
             raise UserError(_("Add your Almacenes Elite connection key in Purchase › Configuration › Settings."))
-        return (company.ea_api_url or DEFAULT_URL).rstrip('/'), company.ea_api_key.strip()
+        return self._ea_base_url(company), company.ea_api_key.strip()
+
+    @api.model
+    def _ea_base_url(self, company):
+        url = (company.sudo().ea_api_url or DEFAULT_URL).strip().rstrip('/')
+        if not url.lower().startswith('https://'):
+            raise UserError(_("The Almacenes Elite address must start with https:// (the connection key is never sent unencrypted)."))
+        return url
 
     # ------------------------------------------------------------------ low level
     @api.model
@@ -95,7 +106,7 @@ class AlmacenesEliteApi(models.AbstractModel):
         """The only calls made without a connection key (there is none yet): becoming a customer and collecting the key of an
         existing account once it is confirmed. Session + POST with its CSRF token. Returns (status, body)."""
         company = (company or self.env.company).sudo()
-        url = (company.ea_api_url or DEFAULT_URL).rstrip('/')
+        url = self._ea_base_url(company)
         http = requests.Session()
         headers = {'Accept': 'application/json', 'User-Agent': USER_AGENT}
         try:

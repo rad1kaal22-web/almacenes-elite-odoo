@@ -9,7 +9,7 @@ class ResConfigSettings(models.TransientModel):
     _inherit = 'res.config.settings'
 
     ea_consent = fields.Boolean(related='company_id.ea_consent', readonly=False)
-    ea_api_url = fields.Char(related='company_id.ea_api_url', readonly=False)
+    ea_api_url = fields.Char(related='company_id.ea_api_url', readonly=False, groups='base.group_system')
     ea_api_key = fields.Char(related='company_id.ea_api_key', readonly=False, groups='base.group_system')
     ea_partner_id = fields.Many2one(related='company_id.ea_partner_id', readonly=True)
     ea_account_name = fields.Char(related='company_id.ea_account_name', readonly=True)

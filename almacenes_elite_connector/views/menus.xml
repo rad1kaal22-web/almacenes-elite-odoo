@@ -5,6 +5,7 @@
         <field name="model_id" ref="purchase.model_purchase_order"/>
         <field name="state">code</field>
         <field name="code">model._ea_sync_company(env.company)</field>
+        <field name="groups_id" eval="[(4, ref('purchase.group_purchase_manager'))]"/>
     </record>
 
     <record id="action_almacenes_elite_punchout" model="ir.actions.server">
