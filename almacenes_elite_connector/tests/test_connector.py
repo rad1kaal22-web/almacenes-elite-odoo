@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Tests with a fake Almacenes Elite API (no network). Orders are always placed on almaceneselite.com: the app never sends an
 order through the API (the fake API rejects it like the real one, and every test checks it was never even tried)."""
+import base64
 import json
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import requests
 
@@ -211,7 +212,12 @@ class TestAlmacenesEliteConnector(TransactionCase):
         self.assertEqual(action['type'], 'ir.actions.act_url')
         self.assertIn('elite-entrar?t=et_', action['url'])
         params = self.api.last_params['entrar']
-        self.assertTrue(params['volver'].endswith('/almacenes_elite/volver'))
+        self.assertIn('/almacenes_elite/volver/', params['volver'])
+        token = params['volver'].rsplit('/', 1)[1]
+        PO = self.env['purchase.order']
+        self.assertEqual(PO._ea_return_company(token), self.company, "the return address is signed by this Odoo")
+        self.assertIsNone(PO._ea_return_company(token[:-1] + ('0' if token[-1] != '0' else '1')), "a forged one is refused")
+        self.assertIsNone(PO._ea_return_company(None))
         self.assertEqual(params['modo'], 'pedido', "always ordering on the website (there is no cart mode any more)")
 
     def test_web_order_comes_back_confirmed_and_never_twice(self):
@@ -415,6 +421,65 @@ class TestAlmacenesEliteConnector(TransactionCase):
         self.assertEqual(action['type'], 'ir.actions.act_url')
         self.assertEqual((self.api.last_params['entrar']['destino'], self.api.last_params['entrar']['pedido']), ('devolucion', 'S90091'))
 
+    def test_how_it_works_for_a_purchase_user(self):
+        buyer = self._user('Comprador EA', 'purchase.group_purchase_user')
+        wizard = self.env['almacenes.elite.howto'].with_user(buyer).create({})
+        self.assertEqual(wizard.action_open_shop()['url'], 'https://example.test/shop', "no admin settings needed")
+
+    # ------------------------------------------------------------------ robustness of the synchronisation
+    def test_one_failing_order_does_not_block_the_others(self):
+        self.api.web_order('S90120', {'630012': 1})
+        self.api.web_order('S90121', {'630012': 2})
+        PO = self.env['purchase.order']
+        original = type(PO)._ea_import_web_order
+
+        def failing(model, number, **kwargs):
+            if number == 'S90120':
+                raise UserError('boom')
+            return original(model, number, **kwargs)
+
+        with patch.object(type(PO), '_ea_import_web_order', failing):
+            PO._ea_sync_company(self.company)
+        self.assertFalse(PO.search([('ea_order_numbers', '=', 'S90120')]))
+        self.assertEqual(PO.search_count([('ea_order_numbers', '=', 'S90121')]), 1, "the other orders still arrive")
+        self.assertEqual(self.company.ea_orders_since, '2099-01-01T00:00:00', "the next update does not start over")
+        self.assertIn('boom', self.company.ea_last_error)
+
+    def test_confirmed_order_keeps_its_shipping_line_updated(self):
+        freight = self.company.ea_freight_product_id
+        order = self._rfq({'630012': 2})
+        order.write({'order_line': [(0, 0, {'product_id': freight.id, 'product_qty': 1, 'price_unit': 9.0})]})
+        order.button_confirm()
+        self.api.web_order('S90130', {'630012': 2}, ref_cliente=order.name)
+        self.env['purchase.order']._ea_sync_company(self.company)
+        self.assertFalse(self.company.ea_last_error)
+        lines = order.order_line.filtered(lambda l: l.product_id == freight)
+        self.assertEqual((len(lines), lines.price_unit, order.ea_order_numbers), (1, 4.0, 'S90130'),
+                         "a confirmed order cannot lose lines: the shipping line is updated")
+
+    def test_tracking_link_only_http(self):
+        self.api.web_order('S90131', {'630012': 1})
+        order = self.env['purchase.order']._ea_import_web_order('S90131')
+        order.ea_shipments = {'entregas': [{'albaran': 'A1', 'estado': 'enviado', 'seguimiento': 'TRK1', 'url_seguimiento': 'javascript:alert(1)'}]}
+        self.assertNotIn('javascript', order.ea_tracking)
+        self.assertIn('TRK1', order.ea_tracking)
+
+    def test_image_only_from_almacenes_elite(self):
+        png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')
+        resp = MagicMock(status_code=200, headers={'Content-Type': 'image/png'})
+        resp.iter_content.return_value = [png]
+        resp.__enter__.return_value = resp
+        Product = self.env['product.product']
+        with patch('odoo.addons.almacenes_elite_connector.models.product.requests.get', return_value=resp) as get:
+            for n, url in enumerate(('https://evil.test/x.png', 'http://example.test/x.png', 'javascript:alert(1)')):
+                product = Product._ea_get_or_create({'ref': 'IMGX%d' % n, 'nombre': 'Sin imagen', 'precio': 1.0, 'iva': 21.0, 'imagen': url}, self.company)
+                self.assertFalse(product.image_1920)
+            get.assert_not_called()
+            product = Product._ea_get_or_create({'ref': 'IMGOK', 'nombre': 'Con imagen', 'precio': 1.0, 'iva': 21.0,
+                                                 'imagen': 'https://example.test/x.png'}, self.company)
+            self.assertTrue(product.image_1920)
+            self.assertTrue(get.call_args.kwargs.get('stream'))
+
     def test_see_it_before_signing_up(self):
         settings = self.env['res.config.settings'].create({})
         self.assertTrue(settings.action_ea_open_shop()['url'].endswith('/shop'))
@@ -446,6 +511,14 @@ class TestAlmacenesEliteConnector(TransactionCase):
         product_line = bills.invoice_line_ids.filtered(lambda l: l.product_id == order.order_line[0].product_id)
         self.assertEqual(product_line.purchase_line_id, order.order_line[0])
         self.assertTrue(bills.message_main_attachment_id)
+
+    def test_invoice_without_number_matches_nothing(self):
+        other = self.env['account.move'].create({'move_type': 'in_invoice', 'partner_id': self.company.ea_partner_id.id})
+        self.assertFalse(other.ea_invoice_number)
+        before = self.env['account.move'].search_count([])
+        found = self.env['account.move']._ea_import_invoice({'numero': '', 'tipo': 'factura', 'lineas': []}, self.company)
+        self.assertFalse(found, "an invoice without number is never another bill")
+        self.assertEqual(self.env['account.move'].search_count([]), before)
 
     def test_bill_keeps_invoice_vat_rounding(self):
         self._exact_prices()
