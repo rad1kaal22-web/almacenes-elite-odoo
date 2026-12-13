@@ -153,6 +153,11 @@ class TestAlmacenesEliteConnector(TransactionCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.company = cls.env.company
+        # A clean database (no Spanish chart of accounts) has no 21 % purchase VAT: the tests need one, as any Spanish company has
+        if not cls.env['account.tax'].search([('type_tax_use', '=', 'purchase'), ('amount_type', '=', 'percent'), ('amount', '=', 21.0),
+                                              ('company_id', '=', cls.company.id)], limit=1):
+            cls.env['account.tax'].create({'name': 'IVA 21% (test)', 'type_tax_use': 'purchase', 'amount_type': 'percent', 'amount': 21.0,
+                                           'company_id': cls.company.id})
         cls.company.write({'ea_consent': True, 'ea_api_key': 'ea_' + 'a' * 48, 'ea_api_url': 'https://example.test',
                            'ea_web_addresses': False, 'po_double_validation': 'one_step', 'ea_replenish_user_id': False})
         cls.api = FakeApi()
