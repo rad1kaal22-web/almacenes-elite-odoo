@@ -9,21 +9,17 @@ from odoo.http import request
 
 class AlmacenesEliteController(http.Controller):
 
-    @http.route(['/almacenes_elite/volver', '/almacenes_elite/volver/<string:token>'], type='http', auth='user', methods=['GET'],
-                sitemap=False)
-    def ea_back_from_website(self, token=None, pedido=None, direcciones=None, **kwargs):
+    @http.route('/almacenes_elite/volver', type='http', auth='user', methods=['GET'], sitemap=False)
+    def ea_back_from_website(self, pedido=None, direcciones=None, **kwargs):
         """almaceneselite.com sends the buyer back here with the orders placed (pedido=S12345, or S12345,S12346 when part of it
         ships separately). Without it (they left without buying) it opens the purchase orders. ``direcciones`` (si/no) is the
-        answer given on the website about adding new delivery addresses to this Odoo. ``token`` is signed by this Odoo when the
-        website was opened: without a valid one nothing is imported here (the automatic update brings the orders anyway)."""
+        answer given on the website about adding new delivery addresses to this Odoo.
+        Only orders that the Almacenes Elite API confirms for this company's key are imported, so a forged link creates nothing."""
         if not request.env.user.has_group('purchase.group_purchase_user'):
             raise Forbidden()
         PurchaseOrder = request.env['purchase.order']
-        company = PurchaseOrder._ea_return_company(token)
-        if not company:
-            return request.redirect('/web#model=purchase.order&view_type=list')
         try:
-            orders = PurchaseOrder.with_company(company)._ea_back_from_website(pedido=pedido, direcciones=direcciones)
+            orders = PurchaseOrder._ea_back_from_website(pedido=pedido, direcciones=direcciones)
         except (UserError, AccessError) as exc:
             request.env.cr.rollback()
             body = Markup('<p>%s</p><p><a href="/web#model=purchase.order&amp;view_type=list">%s</a></p>') % (exc.args[0] if exc.args else exc, _("Back to Purchase"))

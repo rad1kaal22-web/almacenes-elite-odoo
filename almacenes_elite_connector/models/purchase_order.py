@@ -8,9 +8,7 @@ to the website cart with one click; the order placed there confirms that same RF
 invoices come back by themselves."""
 import json
 import logging
-import time
 from datetime import timedelta
-from hmac import compare_digest
 
 import psycopg2
 from markupsafe import Markup, escape
@@ -18,7 +16,6 @@ from markupsafe import Markup, escape
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import float_is_zero, format_date, formatLang
-from odoo.tools.misc import hmac as ea_hmac
 
 from .compat import ea_note, po_line_taxes_field, po_line_uom
 
@@ -36,8 +33,8 @@ EA_STATES = [
 API_STATE = {'confirmado': 'confirmed', 'pendiente_aprobacion': 'approval', 'presupuesto': 'approval', 'pendiente_pago': 'payment',
              'rechazado': 'rejected', 'cancelado': 'cancelled'}
 OPEN_STATES = ('draft', 'sent', 'to approve', 'purchase')   # an order of this Odoo that can still be placed on the website
+RETURN_PATH = '/almacenes_elite/volver'   # exactly this: almaceneselite.com accepts no other return address
 WEB_OPEN_HOURS = 12   # after opening the website from Odoo, its orders are checked every few minutes for this long
-RETURN_HOURS = 24     # how long the signed «back to Odoo» address given to the website is valid
 SYNC_LOCK = 0x4541    # advisory lock (with the company id): one synchronisation per company at a time
 
 
@@ -336,30 +333,9 @@ class PurchaseOrder(models.Model):
         """What the website needs to bring the person back: this Odoo's return address, the mode, whether new delivery
         addresses may be added here and which of the account's addresses this Odoo already has (to warn about the others)."""
         base = (self.env['ir.config_parameter'].sudo().get_param('web.base.url') or '').rstrip('/')
-        return {'volver': base + '/almacenes_elite/volver/' + self._ea_return_token(company), 'modo': mode,
+        return {'volver': base + RETURN_PATH, 'modo': mode,
                 'dir_odoo': {'add': 'si', 'manual': 'no'}.get(company.ea_web_addresses or '', ''),
                 'dir_conocidas': ','.join(str(i) for i in self._ea_known_address_ids(company))}
-
-    @api.model
-    def _ea_return_token(self, company, stamp=None):
-        """Signed by this Odoo for this person and company: «company.time.signature» (the return address cannot be forged)."""
-        stamp = int(stamp or time.time())
-        message = '%s:%s:%s' % (self.env.uid, company.id, stamp)
-        return '%s.%s.%s' % (company.id, stamp, ea_hmac(self.env(su=True), 'almacenes_elite', message))
-
-    @api.model
-    def _ea_return_company(self, token):
-        """The company of a valid return token of this person (signed here, not older than RETURN_HOURS), or None."""
-        try:
-            company_id, stamp, _signature = str(token or '').split('.')
-            company_id, stamp = int(company_id), int(stamp)
-        except ValueError:
-            return None
-        company = self.env['res.company'].browse(company_id)
-        if company_id not in self.env.user.company_ids.ids or not 0 <= time.time() - stamp <= RETURN_HOURS * 3600 \
-                or not compare_digest(self._ea_return_token(company, stamp).encode(), str(token).encode()):
-            return None
-        return company
 
     def action_ea_request_payment_change(self):
         return (self[:1].company_id or self.env.company)._ea_request_payment_change()

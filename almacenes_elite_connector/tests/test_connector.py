@@ -217,12 +217,8 @@ class TestAlmacenesEliteConnector(TransactionCase):
         self.assertEqual(action['type'], 'ir.actions.act_url')
         self.assertIn('elite-entrar?t=et_', action['url'])
         params = self.api.last_params['entrar']
-        self.assertIn('/almacenes_elite/volver/', params['volver'])
-        token = params['volver'].rsplit('/', 1)[1]
-        PO = self.env['purchase.order']
-        self.assertEqual(PO._ea_return_company(token), self.company, "the return address is signed by this Odoo")
-        self.assertIsNone(PO._ea_return_company(token[:-1] + ('0' if token[-1] != '0' else '1')), "a forged one is refused")
-        self.assertIsNone(PO._ea_return_company(None))
+        self.assertTrue(params['volver'].endswith('/almacenes_elite/volver'),
+                        "exactly this path, no token or parameters: almaceneselite.com refuses any other return address")
         self.assertEqual(params['modo'], 'pedido', "always ordering on the website (there is no cart mode any more)")
 
     def test_web_order_comes_back_confirmed_and_never_twice(self):
