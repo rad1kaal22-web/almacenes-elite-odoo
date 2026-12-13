@@ -2,6 +2,7 @@
 import base64
 import logging
 
+import psycopg2
 from markupsafe import Markup
 
 from odoo import _, api, fields, models
@@ -17,14 +18,27 @@ class AccountMove(models.Model):
 
     ea_invoice_number = fields.Char(string="Almacenes Elite invoice", copy=False, readonly=True, index=True)
 
+    def init(self):
+        super().init()
+        # never twice, even when two updates import the same invoice at once
+        try:
+            with self.env.cr.savepoint(flush=False):
+                self.env.cr.execute("""CREATE UNIQUE INDEX IF NOT EXISTS account_move_ea_invoice_number_uniq
+                                       ON account_move (company_id, move_type, ea_invoice_number)
+                                       WHERE ea_invoice_number IS NOT NULL AND ea_invoice_number != ''""")
+        except psycopg2.Error as exc:   # duplicates already in the database: they have to be removed by hand first
+            _logger.warning("Almacenes Elite: unique index on vendor bills not created: %s", exc)
+
     @api.model
     def _ea_import_invoice(self, invoice, company):
         """Creates a draft vendor bill (or refund) from an Almacenes Elite invoice, linked to the purchase order lines,
         with the original PDF attached. Never twice: the invoice number is the key."""
         company = company.sudo()
+        Move = self.sudo().with_company(company)
+        if not invoice.get('numero'):   # without its number it cannot be told apart from any other bill
+            return Move.browse()
         vendor = company.ea_partner_id
         move_type = 'in_refund' if invoice.get('tipo') == 'abono' else 'in_invoice'
-        Move = self.sudo().with_company(company)
         existing = Move.search([('company_id', '=', company.id), ('move_type', '=', move_type),
                                 '|', ('ea_invoice_number', '=', invoice.get('numero')),
                                 '&', ('partner_id', 'child_of', vendor.commercial_partner_id.id), ('ref', '=', invoice.get('numero'))], limit=1)

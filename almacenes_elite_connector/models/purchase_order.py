@@ -8,13 +8,17 @@ to the website cart with one click; the order placed there confirms that same RF
 invoices come back by themselves."""
 import json
 import logging
+import time
 from datetime import timedelta
+from hmac import compare_digest
 
+import psycopg2
 from markupsafe import Markup, escape
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import float_is_zero, format_date, formatLang
+from odoo.tools.misc import hmac as ea_hmac
 
 from .compat import ea_note, po_line_taxes_field, po_line_uom
 
@@ -33,6 +37,13 @@ API_STATE = {'confirmado': 'confirmed', 'pendiente_aprobacion': 'approval', 'pre
              'rechazado': 'rejected', 'cancelado': 'cancelled'}
 OPEN_STATES = ('draft', 'sent', 'to approve', 'purchase')   # an order of this Odoo that can still be placed on the website
 WEB_OPEN_HOURS = 12   # after opening the website from Odoo, its orders are checked every few minutes for this long
+RETURN_HOURS = 24     # how long the signed «back to Odoo» address given to the website is valid
+SYNC_LOCK = 0x4541    # advisory lock (with the company id): one synchronisation per company at a time
+
+
+def ea_safe_link(link):
+    """Tracking links from Almacenes Elite: only http(s) (never javascript: or other schemes)."""
+    return link if isinstance(link, str) and link.strip().lower().startswith(('https://', 'http://')) else None
 
 
 class PurchaseOrder(models.Model):
@@ -57,6 +68,17 @@ class PurchaseOrder(models.Model):
     ea_availability = fields.Html(string="Availability at Almacenes Elite", compute='_compute_ea_hints', sanitize=True)
     ea_has_alternatives = fields.Boolean(string="Has alternatives with stock", compute='_compute_ea_hints')
 
+    def init(self):
+        super().init()
+        # never twice, even when the crons, «Update now» and the return from the website import the same order at once
+        try:
+            with self.env.cr.savepoint(flush=False):
+                self.env.cr.execute("""CREATE UNIQUE INDEX IF NOT EXISTS purchase_order_ea_order_numbers_uniq
+                                       ON purchase_order (company_id, ea_order_numbers)
+                                       WHERE ea_order_numbers IS NOT NULL AND ea_order_numbers != ''""")
+        except psycopg2.Error as exc:   # duplicates already in the database: they have to be merged by hand first
+            _logger.warning("Almacenes Elite: unique index on purchase orders not created: %s", exc)
+
     @api.depends('partner_id', 'company_id.ea_partner_id')
     def _compute_ea_is_elite(self):
         for order in self:
@@ -70,7 +92,7 @@ class PurchaseOrder(models.Model):
             data = order.ea_shipments or {}
             rows = []
             for ship in data.get('entregas') or []:
-                link, number = ship.get('url_seguimiento'), ship.get('seguimiento') or ''
+                link, number = ea_safe_link(ship.get('url_seguimiento')), ship.get('seguimiento') or ''
                 tracking = Markup('<a href="%s" target="_blank" rel="noopener">%s</a>') % (link, number) if link and number else escape(number)
                 rows.append(Markup('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>') % (
                     ship.get('albaran') or '', labels.get(ship.get('estado'), ship.get('estado') or ''),
@@ -314,9 +336,30 @@ class PurchaseOrder(models.Model):
         """What the website needs to bring the person back: this Odoo's return address, the mode, whether new delivery
         addresses may be added here and which of the account's addresses this Odoo already has (to warn about the others)."""
         base = (self.env['ir.config_parameter'].sudo().get_param('web.base.url') or '').rstrip('/')
-        return {'volver': base + '/almacenes_elite/volver', 'modo': mode,
+        return {'volver': base + '/almacenes_elite/volver/' + self._ea_return_token(company), 'modo': mode,
                 'dir_odoo': {'add': 'si', 'manual': 'no'}.get(company.ea_web_addresses or '', ''),
                 'dir_conocidas': ','.join(str(i) for i in self._ea_known_address_ids(company))}
+
+    @api.model
+    def _ea_return_token(self, company, stamp=None):
+        """Signed by this Odoo for this person and company: «company.time.signature» (the return address cannot be forged)."""
+        stamp = int(stamp or time.time())
+        message = '%s:%s:%s' % (self.env.uid, company.id, stamp)
+        return '%s.%s.%s' % (company.id, stamp, ea_hmac(self.env(su=True), 'almacenes_elite', message))
+
+    @api.model
+    def _ea_return_company(self, token):
+        """The company of a valid return token of this person (signed here, not older than RETURN_HOURS), or None."""
+        try:
+            company_id, stamp, _signature = str(token or '').split('.')
+            company_id, stamp = int(company_id), int(stamp)
+        except ValueError:
+            return None
+        company = self.env['res.company'].browse(company_id)
+        if company_id not in self.env.user.company_ids.ids or not 0 <= time.time() - stamp <= RETURN_HOURS * 3600 \
+                or not compare_digest(self._ea_return_token(company, stamp).encode(), str(token).encode()):
+            return None
+        return company
 
     def action_ea_request_payment_change(self):
         return (self[:1].company_id or self.env.company)._ea_request_payment_change()
@@ -476,13 +519,19 @@ class PurchaseOrder(models.Model):
         leftovers = [x for group in by_ref.values() for x in group]
         new_lines = self._ea_web_lines(leftovers, self.company_id.sudo(), with_extra=False) if leftovers else []
         # one line per shipping/discount line of Almacenes Elite, so the order total matches theirs
-        self.order_line.filtered(lambda l: l.product_id == freight).unlink()
-        for api_line in extra:
-            new_lines.append((0, 0, {
-                'product_id': freight.id, 'name': api_line.get('nombre') or api_line.get('descripcion') or freight.name,
-                'product_qty': api_line.get('cantidad') or 1.0, 'price_unit': api_line.get('precio') or 0.0,
-                po_line_taxes_field(self.env): [(6, 0, self.env['product.product']._ea_purchase_taxes(api_line.get('impuestos') or [api_line.get('iva') or 0.0], self.company_id).ids)],
-            }))
+        extra_vals = [{
+            'product_id': freight.id, 'name': api_line.get('nombre') or api_line.get('descripcion') or freight.name,
+            'product_qty': api_line.get('cantidad') or 1.0, 'price_unit': api_line.get('precio') or 0.0,
+            po_line_taxes_field(self.env): [(6, 0, self.env['product.product']._ea_purchase_taxes(api_line.get('impuestos') or [api_line.get('iva') or 0.0], self.company_id).ids)],
+        } for api_line in extra]
+        freight_lines = self.order_line.filtered(lambda l: l.product_id == freight)
+        if self.state in ('purchase', 'done'):
+            # Odoo does not delete lines of a confirmed order: its shipping lines are updated instead (left at 0 when there are fewer)
+            for line in freight_lines:
+                line.write(extra_vals.pop(0) if extra_vals else {'product_qty': 0.0})
+        else:
+            freight_lines.unlink()
+        new_lines += [(0, 0, vals) for vals in extra_vals]
         numbers = ', '.join(o.get('numero') for o in orders if o.get('numero'))
         state = API_STATE.get(body.get('estado'), 'confirmed')
         self.write({'order_line': new_lines, 'partner_ref': numbers or self.partner_ref, 'ea_order_numbers': numbers,
@@ -704,7 +753,22 @@ class PurchaseOrder(models.Model):
         """Orders (status, shipments, orders placed on the website), then invoices. quick=True (every few minutes after opening the
         website from this Odoo): only the orders."""
         company = company.sudo()
+        self.env.cr.execute('SELECT pg_try_advisory_xact_lock(%s, %s)', (SYNC_LOCK, company.id))
+        if not self.env.cr.fetchone()[0]:   # another update of this company is running right now: it brings the same orders
+            _logger.info("Almacenes Elite: %s is already being updated, skipped", company.name)
+            return False
         Api = self.env['almacenes.elite.api']
+        errors = []
+
+        def safely(what, call):
+            # one order or invoice failing never blocks the others (nor the next updates): it is logged and kept as the last error
+            try:
+                with self.env.cr.savepoint():
+                    call()
+            except Exception as exc:
+                _logger.warning("Almacenes Elite: %s of %s could not be updated: %s", what, company.name, exc)
+                errors.append('%s: %s' % (what, exc))
+
         if not quick:
             company._ea_refresh_account()   # payment method, delivery addresses and shipping rule can change at Almacenes Elite
         since = company.ea_orders_since or (fields.Datetime.now() - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%S')
@@ -714,40 +778,47 @@ class PurchaseOrder(models.Model):
             done = set()
             for rfq, group in self._ea_group_web_payments(batch, company):
                 # ordered on the website and the tab was closed before coming back
-                rfq._ea_finish_web_payment(group)
+                safely(rfq.name, lambda: rfq._ea_finish_web_payment(group))
                 done.update(o.get('numero') for o in group)
             for api_order in batch:
-                if api_order.get('numero') in done:
-                    continue
-                if self._ea_find_orders(api_order, company):
-                    self._ea_update_from_api(api_order, company)
-                elif api_order.get('numero') and api_order.get('estado') not in ('rechazado', 'cancelado', 'prueba'):
-                    emailed = self._ea_emailed_rfq(api_order, company)
-                    if emailed:
-                        # this RFQ was sent by email («Send by email» to Almacenes Elite) and they placed it: the same order, not a new one
-                        emailed._ea_link_emailed(api_order)
-                    else:
-                        # bought on almaceneselite.com from this Odoo and not brought back yet (e.g. the tab was closed)
-                        self._ea_import_web_order(api_order['numero'], company=company, api_order=api_order)
+                if api_order.get('numero') not in done:
+                    safely(api_order.get('numero') or '-', lambda: self._ea_sync_order(api_order, company))
             since = body.get('siguiente_desde') or since
             if not body.get('hay_mas'):
                 break
+        vals = {'ea_orders_since': since}
         if quick:
-            company.write({'ea_orders_since': since})
+            if errors:
+                vals['ea_last_error'] = errors[-1][:500]
+            company.write(vals)
             return True
-        vals = {'ea_orders_since': since, 'ea_last_sync': fields.Datetime.now(), 'ea_last_error': False}
+        vals['ea_last_sync'] = fields.Datetime.now()
         if company.ea_import_bills:
             bills_since = company.ea_bills_since or (fields.Datetime.now() - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%S')
             for _page in range(10):
                 body = Api._ea_get('facturas', {'desde': bills_since, 'limite': 50}, company=company)
                 for invoice in body.get('facturas') or []:
-                    self.env['account.move']._ea_import_invoice(invoice, company)
+                    safely(invoice.get('numero') or '-', lambda: self.env['account.move']._ea_import_invoice(invoice, company))
                 bills_since = body.get('siguiente_desde') or bills_since
                 if not body.get('hay_mas'):
                     break
             vals['ea_bills_since'] = bills_since
+        vals['ea_last_error'] = errors[-1][:500] if errors else False
         company.write(vals)
         return True
+
+    @api.model
+    def _ea_sync_order(self, api_order, company):
+        if self._ea_find_orders(api_order, company):
+            self._ea_update_from_api(api_order, company)
+        elif api_order.get('numero') and api_order.get('estado') not in ('rechazado', 'cancelado', 'prueba'):
+            emailed = self._ea_emailed_rfq(api_order, company)
+            if emailed:
+                # this RFQ was sent by email («Send by email» to Almacenes Elite) and they placed it: the same order, not a new one
+                emailed._ea_link_emailed(api_order)
+            else:
+                # bought on almaceneselite.com from this Odoo and not brought back yet (e.g. the tab was closed)
+                self._ea_import_web_order(api_order['numero'], company=company, api_order=api_order)
 
     @api.model
     def _cron_ea_nightly(self):
@@ -761,6 +832,8 @@ class PurchaseOrder(models.Model):
             except Exception as exc:   # one company failing never stops the others
                 self.env.cr.rollback()
                 _logger.warning("Almacenes Elite nightly update failed for %s: %s", company.name, exc)
+                company.write({'ea_last_error': str(exc)[:500]})
+                self.env.cr.commit()
 
     @api.model
     def _ea_nightly_company(self, company):
@@ -827,7 +900,7 @@ class PurchaseOrder(models.Model):
             for ship in shipments:
                 if ship.get('estado') == 'enviado' and ship.get('albaran') not in seen:
                     seen.add(ship.get('albaran'))
-                    number, link = ship.get('seguimiento') or '', ship.get('url_seguimiento')
+                    number, link = ship.get('seguimiento') or '', ea_safe_link(ship.get('url_seguimiento'))
                     tracking = (Markup('<a href="%s" target="_blank" rel="noopener">%s</a>') % (link, number)) if link and number else (number or _("No tracking number"))
                     ea_note(order, Markup('%s<br/>%s') % (
                         _("Almacenes Elite shipped %(doc)s with %(carrier)s.", doc=ship.get('albaran'), carrier=ship.get('transportista') or '-'), tracking))
