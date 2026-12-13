@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""The few differences between Odoo versions, in one place: the same code runs on 17.0, 18.0 and 19.0."""
+"""The few differences between Odoo versions, in one place: the same code runs on 17.0, 18.0 and 19.0.
+
+On 17.0 the scheduled actions of data/ir_cron.xml also need ``numbercall`` = -1 (the field no longer exists from 18.0, so it
+cannot be set in that file): set it in Settings › Technical › Scheduled Actions, or use the 17.0 branch."""
 
 
 def po_line_uom(line):
